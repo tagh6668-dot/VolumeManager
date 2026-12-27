@@ -19,6 +19,8 @@ import android.media.AudioManager
 import android.os.Build
 import android.os.Handler
 import android.os.Looper
+import android.os.PowerManager
+import android.os.SystemClock
 import android.util.Log
 import android.view.Gravity
 import android.view.KeyEvent
@@ -64,8 +66,6 @@ class Service : AccessibilityService() {
         private const val ANIMATION_DURATION = 300L
 
         private const val IDLE_TIMEOUT = 5000L
-        private const val AUTO_REPEAT_DELAY = 100L
-        private const val AUTO_REPEAT_INITIAL_DELAY = 500L
     }
 
     private val windowManager: WindowManager by lazy {
@@ -74,6 +74,9 @@ class Service : AccessibilityService() {
                 WindowManager::class.java
             )!!
         )
+    }
+    private val powerManager: PowerManager? by lazy {
+        getSystemService(PowerManager::class.java)
     }
     private lateinit var manager: Manager
 
@@ -95,36 +98,41 @@ class Service : AccessibilityService() {
         }
 
         private val hideViewRunnable = Runnable(::hideView)
+        private val showViewRunnable = Runnable(::showView)
 
         fun startIdleTimer() {
             removeCallbacks(hideViewRunnable)
             postDelayed(hideViewRunnable, IDLE_TIMEOUT)
         }
 
-        private var repeatAdjustVolumeDirection = 0
-        private val repeatAdjustVolumeRunnable: Runnable = Runnable {
-            adjustVolume()
-            postDelayed(repeatAdjustVolumeRunnable, AUTO_REPEAT_DELAY)
+        fun postShowView() {
+            removeCallbacks(showViewRunnable)
+            post(showViewRunnable)
         }
+    }
 
-        private fun adjustVolume() {
-            manager.audioManager.adjustSuggestedStreamVolume(
-                repeatAdjustVolumeDirection, AudioManager.USE_DEFAULT_STREAM_TYPE, 0
-            )
-            VolumeChangeObserver.notifyVolumeChanged()
-            startIdleTimer()
-        }
-
-        fun startRepeatAdjustVolume(direction: Int) {
-            repeatAdjustVolumeDirection = direction
-            adjustVolume()
-            postDelayed(repeatAdjustVolumeRunnable, AUTO_REPEAT_INITIAL_DELAY)
-        }
-
-        fun stopRepeatAdjustVolume() {
-            removeCallbacks(repeatAdjustVolumeRunnable)
-            startIdleTimer()
-        }
+    private val volumeKeyController by lazy {
+        VolumeKeyRepeatController(
+            nowMs = SystemClock::elapsedRealtime,
+            isInteractive = { powerManager?.isInteractive != false },
+            onAdjustVolume = { direction ->
+                manager.audioManager.adjustSuggestedStreamVolume(
+                    direction, AudioManager.USE_DEFAULT_STREAM_TYPE, 0
+                )
+                VolumeChangeObserver.notifyVolumeChanged()
+                handler.startIdleTimer()
+            },
+            onStop = {
+                handler.startIdleTimer()
+            },
+            scheduleRepeat = { delayMs, runnable ->
+                handler.removeCallbacks(runnable)
+                handler.postDelayed(runnable, delayMs)
+            },
+            cancelRepeat = { runnable ->
+                handler.removeCallbacks(runnable)
+            }
+        )
     }
 
     private var lifecycle: LifecycleRegistry? = null
@@ -325,6 +333,9 @@ class Service : AccessibilityService() {
                 openCameras.add(cameraId)
                 isCameraInUse = openCameras.isNotEmpty()
             }
+            if (isCameraHardwareActiveNotInCall()) {
+                volumeKeyController.stop()
+            }
             Log.i(TAG, "Camera $cameraId unavailable (active), isCameraInUse=$isCameraInUse")
         }
 
@@ -473,6 +484,7 @@ class Service : AccessibilityService() {
                 if (!pkg.isNullOrEmpty() && pkg != packageName) {
                     foregroundPackage = pkg
                     foregroundActivity = event.className?.toString()
+                    stopRepeatIfForegroundBypassed()
                 }
             }
             AccessibilityEvent.TYPE_WINDOWS_CHANGED -> {
@@ -482,6 +494,7 @@ class Service : AccessibilityService() {
                     if (!pkg.isNullOrEmpty() && pkg != packageName) {
                         foregroundPackage = pkg
                         foregroundActivity = rootNode.className?.toString()
+                        stopRepeatIfForegroundBypassed()
                     }
                 } catch (e: Exception) {
                     // Ignored
@@ -490,14 +503,28 @@ class Service : AccessibilityService() {
         }
     }
 
+    private fun stopRepeatIfForegroundBypassed() {
+        if (!volumeKeyController.hasActiveKey()) {
+            return
+        }
+        if (shouldBypassVolumeKey(ForegroundInfo(foregroundPackage, foregroundActivity))) {
+            volumeKeyController.stop()
+        }
+    }
+
     override fun onInterrupt() {
         Log.i(TAG, "onInterrupt")
+        volumeKeyController.reset()
     }
 
     override fun onDestroy() {
         super.onDestroy()
 
         Log.i(TAG, "onDestroy")
+
+        volumeKeyController.reset()
+        currentAnimator?.cancel()
+        handler.removeCallbacksAndMessages(null)
 
         Toast.makeText(this, "Accessibility service died!", Toast.LENGTH_SHORT).show()
 
@@ -559,6 +586,14 @@ class Service : AccessibilityService() {
         return ForegroundInfo(foregroundPackage, foregroundActivity)
     }
 
+    private fun isCameraHardwareActiveNotInCall(): Boolean {
+        if (!isCameraInUse) {
+            return false
+        }
+        val mode = manager.audioManager.mode
+        return mode != AudioManager.MODE_IN_COMMUNICATION && mode != AudioManager.MODE_IN_CALL
+    }
+
     private fun isCameraActiveInForeground(info: ForegroundInfo): Boolean {
         // A. Foreground package or activity is recognized as camera
         if (isCameraApp(info.packageName, info.className)) {
@@ -566,11 +601,24 @@ class Service : AccessibilityService() {
         }
 
         // B. Active camera hardware sensor is open and device is not in a phone/VoIP call
-        if (isCameraInUse) {
-            val inCall = manager.audioManager.mode == AudioManager.MODE_IN_COMMUNICATION ||
-                         manager.audioManager.mode == AudioManager.MODE_IN_CALL
-            if (!inCall) {
-                Log.i(TAG, "Camera sensor in use and not in call, bypassing volume keys")
+        if (isCameraHardwareActiveNotInCall()) {
+            Log.i(TAG, "Camera sensor in use and not in call, bypassing volume keys")
+            return true
+        }
+
+        return false
+    }
+
+    private fun shouldBypassVolumeKey(info: ForegroundInfo): Boolean {
+        if (isCameraActiveInForeground(info)) {
+            Log.i(TAG, "Camera active in foreground, bypassing volume button interception")
+            return true
+        }
+
+        val fgPkg = info.packageName
+        if (fgPkg != null) {
+            val app = manager.apps[fgPkg]
+            if (app != null && app.disableVolumeButtons) {
                 return true
             }
         }
@@ -579,51 +627,74 @@ class Service : AccessibilityService() {
     }
 
     override fun onKeyEvent(event: KeyEvent): Boolean {
+        val keyCode = event.keyCode
         // Only handle `VOLUME_UP` and `VOLUME_DOWN`
-        if (event.keyCode != KeyEvent.KEYCODE_VOLUME_UP && event.keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+        if (keyCode != KeyEvent.KEYCODE_VOLUME_UP && keyCode != KeyEvent.KEYCODE_VOLUME_DOWN) {
+            return false
+        }
+
+        val action = event.action
+        val isCanceled = (event.flags and KeyEvent.FLAG_CANCELED) != 0
+
+        if (action == KeyEvent.ACTION_UP) {
+            // Stop active repeat and balance DOWN/UP consumption even if foreground changed mid-press.
+            if (volumeKeyController.onKeyUp(keyCode)) {
+                return true
+            }
+            if (isCameraHardwareActiveNotInCall()) {
+                return false
+            }
+            return !shouldBypassVolumeKey(getForegroundApp())
+        }
+
+        if (action != KeyEvent.ACTION_DOWN) {
+            return volumeKeyController.hasConsumedKey(keyCode)
+        }
+
+        // Fast-path system key-repeat events if we already own this active key press.
+        if (event.repeatCount > 0 && (volumeKeyController.isKeyActive(keyCode) || volumeKeyController.hasConsumedKey(keyCode))) {
+            return if (isCanceled) {
+                volumeKeyController.onKeyUp(keyCode)
+            } else {
+                true
+            }
+        }
+
+        if (isCameraHardwareActiveNotInCall()) {
+            Log.i(TAG, "Camera sensor in use and not in call, bypassing volume keys")
+            volumeKeyController.onBypassedKeyDown(keyCode)
             return false
         }
 
         val fgInfo = getForegroundApp()
         Log.i(
             TAG,
-            "onKeyEvent action = ${event.action}, key code = ${event.keyCode}, fgPkg = ${fgInfo.packageName}, fgCls = ${fgInfo.className}, cameraInUse = $isCameraInUse"
+            "onKeyEvent action = $action, key code = $keyCode, repeat = ${event.repeatCount}, fgPkg = ${fgInfo.packageName}, fgCls = ${fgInfo.className}, cameraInUse = $isCameraInUse"
         )
 
-        // Bypass volume button interception for camera (allows taking photo/recording video)
-        if (isCameraActiveInForeground(fgInfo)) {
-            Log.i(TAG, "Camera active in foreground, bypassing volume button interception")
+        if (shouldBypassVolumeKey(fgInfo)) {
+            volumeKeyController.onBypassedKeyDown(keyCode)
             return false
         }
 
-        val fgPkg = fgInfo.packageName
-        if (fgPkg != null) {
-            val app = manager.apps[fgPkg]
-            if (app != null && app.disableVolumeButtons) {
-                return false
-            }
-        }
-
-        // If root is checking or denied, trigger reconnect in background but continue intercepting volume keys
+        // If root is checking or denied, trigger reconnect in background without blocking key handling.
         if (manager.rootStatus != Manager.RootStatus.Connected) {
             manager.connectRoot(this)
         }
 
-        when (event.action) {
-            KeyEvent.ACTION_DOWN -> {
-                handler.startRepeatAdjustVolume(
-                    if (event.keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
-                        AudioManager.ADJUST_RAISE
-                    } else {
-                        AudioManager.ADJUST_LOWER
-                    }
-                )
-                showView()
-            }
-
-            KeyEvent.ACTION_UP -> handler.stopRepeatAdjustVolume()
+        val direction = if (keyCode == KeyEvent.KEYCODE_VOLUME_UP) {
+            AudioManager.ADJUST_RAISE
+        } else {
+            AudioManager.ADJUST_LOWER
         }
 
-        return true
+        return when (volumeKeyController.onKeyDown(keyCode, direction, event.repeatCount, isCanceled)) {
+            VolumeKeyRepeatController.KeyDownOutcome.STARTED -> {
+                handler.postShowView()
+                true
+            }
+            VolumeKeyRepeatController.KeyDownOutcome.CONSUMED_NO_OP -> true
+            VolumeKeyRepeatController.KeyDownOutcome.IGNORED_NOT_OWNER -> false
+        }
     }
 }

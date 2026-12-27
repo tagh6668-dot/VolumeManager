@@ -27,7 +27,7 @@ jobs:
           cache: "gradle"
 
       - name: Build
-        run: ./gradlew assembleRelease assembleDebug
+        run: ./gradlew testDebugUnitTest assembleRelease assembleDebug
 
       - name: Locate APKs
         run: |

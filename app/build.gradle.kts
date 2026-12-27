@@ -17,8 +17,8 @@ android {
         applicationId = "moe.chensi.volume"
         minSdk = 33
         targetSdk = 35
-        versionCode = 25
-        versionName = "0.3-beta.24"
+        versionCode = 26
+        versionName = "0.3-beta.25"
 
         testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     }

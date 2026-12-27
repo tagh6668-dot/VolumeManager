@@ -19,6 +19,7 @@ import moe.chensi.volume.system.AudioPlaybackConfigurationProxy
 import moe.chensi.volume.system.NotificationManagerProxy
 import moe.chensi.volume.system.PackageManagerProxy
 import org.joor.Reflect
+import java.util.concurrent.atomic.AtomicBoolean
 
 @SuppressLint("PrivateApi")
 class Manager(private val context: Context, dataStore: DataStore<Preferences>) {
@@ -45,21 +46,41 @@ class Manager(private val context: Context, dataStore: DataStore<Preferences>) {
         connectRoot(context)
     }
 
+    private val isConnectingRoot = AtomicBoolean(false)
+
     private val rootConnection = object : android.content.ServiceConnection {
         override fun onServiceConnected(name: android.content.ComponentName, service: android.os.IBinder) {
             rootService = IRootService.Stub.asInterface(service)
             _rootStatus = RootStatus.Connected
+            isConnectingRoot.set(false)
             start()
         }
 
         override fun onServiceDisconnected(name: android.content.ComponentName) {
             rootService = null
             _rootStatus = RootStatus.Checking
+            isConnectingRoot.set(false)
         }
     }
 
     fun connectRoot(context: Context) {
-        _rootStatus = RootStatus.Checking
+        if (!isConnectingRoot.compareAndSet(false, true)) {
+            return
+        }
+
+        val mainHandler = android.os.Handler(android.os.Looper.getMainLooper())
+        if (android.os.Looper.myLooper() == android.os.Looper.getMainLooper()) {
+            if (rootService == null) {
+                _rootStatus = RootStatus.Checking
+            }
+        } else {
+            mainHandler.post {
+                if (rootService == null) {
+                    _rootStatus = RootStatus.Checking
+                }
+            }
+        }
+
         Thread {
             try {
                 val cached = com.topjohnwu.superuser.Shell.getCachedShell()
@@ -71,19 +92,27 @@ class Manager(private val context: Context, dataStore: DataStore<Preferences>) {
 
                 val shell = com.topjohnwu.superuser.Shell.getShell()
                 if (shell.isRoot) {
-                    android.os.Handler(android.os.Looper.getMainLooper()).post {
+                    mainHandler.post {
                         try {
                             val intent = android.content.Intent(context, RootServiceImpl::class.java)
                             com.topjohnwu.superuser.ipc.RootService.bind(intent, rootConnection)
                         } catch (e: Exception) {
                             _rootStatus = RootStatus.Denied
+                        } finally {
+                            isConnectingRoot.set(false)
                         }
                     }
                 } else {
-                    _rootStatus = RootStatus.Denied
+                    mainHandler.post {
+                        _rootStatus = RootStatus.Denied
+                        isConnectingRoot.set(false)
+                    }
                 }
             } catch (e: Exception) {
-                _rootStatus = RootStatus.Denied
+                mainHandler.post {
+                    _rootStatus = RootStatus.Denied
+                    isConnectingRoot.set(false)
+                }
             }
         }.start()
     }

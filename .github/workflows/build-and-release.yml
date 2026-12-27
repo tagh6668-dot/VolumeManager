@@ -28,8 +28,8 @@ jobs:
       - name: Grant Execute Permission to Gradlew
         run: chmod +x gradlew
 
-      - name: Build Release APK
-        run: ./gradlew assembleRelease
+      - name: Run Unit Tests and Build Release APK
+        run: ./gradlew testDebugUnitTest assembleRelease
 
       - name: Locate APK
         run: |
